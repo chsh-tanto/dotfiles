@@ -1,0 +1,14 @@
+[Unit]
+Description=libcamera to v4l2loopback relay (camera runs only while an app reads it)
+Before=wireplumber.service
+
+[Service]
+Type=notify
+ExecStart=%h/.local/bin/camera-relay-ondemand
+Restart=on-failure
+RestartSec=2
+Environment=LIBCAMERA_SOFTISP_MODE=cpu
+Environment=LIBCAMERA_LOG_LEVELS=*:ERROR
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Run the libcamera -> v4l2loopback relay only while an app is streaming.
+
+This process is the only writer on the loopback device, for its whole life:
+  idle:   format set and one black frame written (which claims the writer
+          stream), so apps still see a capture device with a format, but the
+          IPU6 camera and the CPU software ISP are off;
+  active: a gst-launch child decodes the camera and pipes raw YUY2 frames to
+          us on stdout; we write() them into the device.
+v4l2loopback (>= 0.13) raises V4L2_EVENT_PRI_CLIENT_USAGE when a reader
+starts or stops streaming; that toggles idle/active (stop after a grace
+period so apps that probe the device briefly don't bounce the camera).
+"""
+import errno
+import fcntl
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+DEVICE = os.environ.get("RELAY_DEVICE", "/dev/video60")
+WIDTH, HEIGHT = 1920, 1200
+FRAME = WIDTH * HEIGHT * 2  # YUY2
+GRACE_S = float(os.environ.get("RELAY_GRACE_S", "3"))
+GST = [
+    "gst-launch-1.0", "-q",
+    "libcamerasrc", "!", f"video/x-raw,width={WIDTH},height={HEIGHT}",
+    "!", "videoconvert", "!", "video/x-raw,format=YUY2",
+    "!", "fdsink", "fd=1", "sync=false",
+]
+
+# ioctl numbers / layouts for x86_64 (from linux/videodev2.h)
+VIDIOC_S_FMT = 0xC0D05605
+VIDIOC_S_CTRL = 0xC008561C
+VIDIOC_SUBSCRIBE_EVENT = 0x4020565A
+VIDIOC_DQEVENT = 0x80885659
+V4L2_BUF_TYPE_VIDEO_OUTPUT = 2
+V4L2_FIELD_NONE = 1
+V4L2_COLORSPACE_REC709 = 3
+YUYV = int.from_bytes(b"YUYV", "little")
+CID_KEEP_FORMAT = 0x0098F900
+EVENT_CLIENT_USAGE = 0x08000000 + 0x08E00000 + 1
+V4L2_EVENT_SUB_FL_SEND_INITIAL = 1
+
+BLACK = b"\x10\x80" * (WIDTH * HEIGHT)
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def notify(msg):
+    path = os.environ.get("NOTIFY_SOCKET")
+    if not path:
+        return
+    if path.startswith("@"):
+        path = "\0" + path[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        s.sendto(msg.encode(), path)
+
+
+def open_writer():
+    fd = os.open(DEVICE, os.O_RDWR)
+    # keep_format makes the device announce CAPTURE only; not wanted here.
+    fcntl.ioctl(fd, VIDIOC_S_CTRL, struct.pack("Ii", CID_KEEP_FORMAT, 0))
+    pix = struct.pack("12I", WIDTH, HEIGHT, YUYV, V4L2_FIELD_NONE,
+                      WIDTH * 2, FRAME, V4L2_COLORSPACE_REC709, 0, 0, 0, 0, 0)
+    fmt = struct.pack("I4x", V4L2_BUF_TYPE_VIDEO_OUTPUT) + pix.ljust(200, b"\0")
+    fcntl.ioctl(fd, VIDIOC_S_FMT, bytearray(fmt))
+    os.write(fd, BLACK)  # first write() claims the writer stream
+    return fd
+
+
+def open_watcher():
+    # Separate non-blocking handle: DQEVENT on a blocking fd waits forever
+    # once the queue is empty.
+    fd = os.open(DEVICE, os.O_RDWR | os.O_NONBLOCK)
+    sub = struct.pack("3I20x", EVENT_CLIENT_USAGE, 0, V4L2_EVENT_SUB_FL_SEND_INITIAL)
+    fcntl.ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, sub)
+    return fd
+
+
+def read_usage(fd):
+    """Drain pending events; return the latest reader count (or None)."""
+    count = None
+    while True:
+        buf = bytearray(136)
+        try:
+            fcntl.ioctl(fd, VIDIOC_DQEVENT, buf)
+        except OSError as e:
+            if e.errno in (errno.ENOENT, errno.EAGAIN):
+                return count
+            raise
+        etype, = struct.unpack_from("I", buf, 0)
+        if etype == EVENT_CLIENT_USAGE:
+            count, = struct.unpack_from("I", buf, 8)
+
+
+class Relay:
+    def __init__(self, dev_fd):
+        self.dev_fd = dev_fd
+        self.proc = None
+        self.thread = None
+
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def _pump(self, pipe):
+        buf = bytearray(FRAME)
+        view = memoryview(buf)
+        while True:
+            got = 0
+            while got < FRAME:
+                n = pipe.readinto(view[got:])
+                if not n:
+                    return
+                got += n
+            try:
+                os.write(self.dev_fd, buf)
+            except OSError as e:
+                log(f"write to {DEVICE} failed: {e}")
+                return
+
+    def start(self):
+        log("reader streaming -> starting camera")
+        self.proc = subprocess.Popen(GST, stdout=subprocess.PIPE, bufsize=0)
+        self.thread = threading.Thread(target=self._pump,
+                                       args=(self.proc.stdout,), daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if self.proc is None:
+            return
+        log("no readers -> stopping camera")
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGINT)
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.thread.join(2)
+        self.proc.stdout.close()
+        self.proc = self.thread = None
+
+
+def main():
+    stopping = False
+
+    def on_term(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    dev = open_writer()
+    watcher = open_watcher()
+    relay = Relay(dev)
+    notify("READY=1")
+    log(f"idle: writer on {DEVICE}, camera off")
+
+    readers = 0
+    idle_since = None
+    failures = 0
+    poller = select.poll()
+    poller.register(watcher, select.POLLPRI)
+
+    while not stopping:
+        timeout = 500 if (relay.proc or idle_since) else 1000
+        try:
+            if poller.poll(timeout):
+                c = read_usage(watcher)
+                if c is not None:
+                    readers = c
+        except InterruptedError:
+            continue
+
+        if readers:
+            idle_since = None
+            if not relay.running():
+                if relay.proc is not None:
+                    failures += 1
+                    log(f"camera pipeline exited ({relay.proc.returncode}); retry {failures}")
+                    relay.stop()
+                    time.sleep(min(30, 2 ** failures))
+                relay.start()
+        elif relay.proc is not None:
+            if idle_since is None:
+                idle_since = time.monotonic()
+            elif time.monotonic() - idle_since >= GRACE_S:
+                relay.stop()
+                idle_since = None
+                failures = 0
+                log("idle: camera off")
+
+    relay.stop()
+    os.close(watcher)
+    os.close(dev)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
